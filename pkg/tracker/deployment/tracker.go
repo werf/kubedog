@@ -325,7 +325,11 @@ func (d *Tracker) Track(ctx context.Context) (err error) {
 				if err != nil {
 					return err
 				}
-				if len(d.knownReplicaSets) == 0 {
+				// Pods and ReplicaSets arrive from separate informers, so the pod's
+				// ReplicaSet may not be known yet when this pod is added. If it is unknown
+				// we cannot tell whether it is new, so treat it as new rather than silently
+				// suppressing its logs (as was already done for a fully-empty set).
+				if _, known := d.knownReplicaSets[rsName]; !known {
 					rsNew = true
 				}
 
