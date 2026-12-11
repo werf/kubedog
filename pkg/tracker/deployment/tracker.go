@@ -702,6 +702,11 @@ func (d *Tracker) runPodTracker(_ctx context.Context, podName, rsName string) er
 	podTracker := pod.NewTracker(podName, d.Namespace, d.Kube, d.InformerFactory, pod.Options{
 		IgnoreLogs:                               ignoreLogs,
 		IgnoreReadinessProbeFailsByContainerName: d.ignoreReadinessProbeFailsByContainerName,
+		// For a Deployment a Ready pod means "startup finished", so once it is Ready we
+		// stop streaming its container logs to avoid flooding the deploy output with
+		// runtime/access logs while the rest of the rollout is still in progress. The pod
+		// tracker only applies this to containers that have a readiness probe.
+		StopLogsOnReady: !ignoreLogs,
 	})
 	if !d.LogsFromTime.IsZero() {
 		podTracker.LogsFromTime = d.LogsFromTime
