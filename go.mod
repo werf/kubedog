@@ -10,7 +10,7 @@ require (
 	github.com/gookit/color v1.6.0
 	github.com/samber/lo v1.53.0
 	github.com/stretchr/testify v1.11.1
-	github.com/werf/logboek v0.6.1
+	github.com/werf/logboek v0.7.2-0.20261216134357-920e1fa76f52
 	github.com/xeipuuv/gojsonschema v1.2.0
 	k8s.io/api v0.35.3
 	k8s.io/apimachinery v0.35.3
