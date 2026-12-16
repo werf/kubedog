@@ -3,7 +3,7 @@ version: "3"
 silent: true
 
 vars:
-  golangciLintVersion: "v2.5.0"
+  golangciLintVersion: "v2.11.4"
 
 includes:
   lint:
