@@ -30,5 +30,16 @@ repository:
     assessments:
       self:
         comment: Self assessment has not yet been completed.
+    tools:
+      - name: GitHub secret scanning
+        type: secret
+        comment: Secret scanning and push protection are enabled for the repository.
+        rulesets:
+          - default
+        integration:
+          adhoc: true
+          ci: true
+          release: false
+        results: {}
   documentation:
     contributing-guide: https://github.com/werf/kubedog/blob/main/CONTRIBUTING.md
