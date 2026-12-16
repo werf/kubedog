@@ -1,0 +1,32 @@
+# OpenSSF Security Insights: https://github.com/ossf/security-insights-spec
+# The project section is inherited from werf/werf through header.project-si-source.
+header:
+  schema-version: 2.2.0
+  last-updated: "2026-12-16"
+  last-reviewed: "2026-12-16"
+  url: https://raw.githubusercontent.com/werf/kubedog/main/security-insights.yml
+  project-si-source: https://raw.githubusercontent.com/werf/werf/main/security-insights.yml
+repository:
+  url: https://github.com/werf/kubedog
+  status: active
+  accepts-change-request: true
+  accepts-automated-change-request: true
+  core-team:
+    - name: Ilya Lesikov
+      social: https://github.com/ilya-lesikov
+      primary: true
+  license:
+    url: https://github.com/werf/kubedog/blob/main/LICENSE
+    expression: Apache-2.0
+  release:
+    automated-pipeline: false
+    distribution-points:
+      - uri: https://pkg.go.dev/github.com/werf/kubedog
+        comment: Go module, fetched through the Go module proxy.
+      - uri: https://github.com/werf/kubedog/releases
+        comment: Release notes for every version.
+    changelog: https://github.com/werf/kubedog/blob/main/CHANGELOG.md
+  security:
+    assessments:
+      self:
+        comment: Self assessment has not yet been completed.
