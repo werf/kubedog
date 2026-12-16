@@ -30,3 +30,5 @@ repository:
     assessments:
       self:
         comment: Self assessment has not yet been completed.
+  documentation:
+    contributing-guide: https://github.com/werf/kubedog/blob/main/CONTRIBUTING.md
