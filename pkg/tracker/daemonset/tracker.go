@@ -390,6 +390,7 @@ func (d *Tracker) runPodTracker(ctx context.Context, podName string) error {
 	podTracker := pod.NewTracker(podName, d.Namespace, d.Kube, d.InformerFactory, pod.Options{
 		IgnoreLogs:                               ignoreLogs,
 		IgnoreReadinessProbeFailsByContainerName: d.ignoreReadinessProbeFailsByContainerName,
+		StopLogsOnReady:                          !ignoreLogs,
 	})
 	if !d.LogsFromTime.IsZero() {
 		podTracker.LogsFromTime = d.LogsFromTime

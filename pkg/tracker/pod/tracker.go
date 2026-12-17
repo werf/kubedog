@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/samber/lo"
@@ -87,6 +88,20 @@ type Tracker struct {
 
 	ignoreLogs bool
 
+	// stopLogsOnReady, when enabled and the container has a readiness probe, marks
+	// the container's logs as done once the pod becomes Ready. Ready then means
+	// "startup finished", so runtime/access logs (e.g. a webserver already serving
+	// traffic) stop flooding the deploy output while the rollout continues.
+	// Containers without a readiness probe (and Jobs) are never stopped, since for
+	// them Ready is reached as soon as they start Running.
+	stopLogsOnReady bool
+
+	// Per-container cancel functions used to interrupt an in-flight container log
+	// follow as soon as the pod becomes Ready. Guarded by sync.Map because it is
+	// written from the container-tracking goroutine and read from the main Start
+	// loop goroutine.
+	containerLogFollowCancel sync.Map // containerName -> context.CancelFunc
+
 	readinessProbes                          map[string]*ReadinessProbe
 	ignoreReadinessProbeFailsByContainerName map[string]time.Duration
 
@@ -105,6 +120,10 @@ type Tracker struct {
 type Options struct {
 	IgnoreReadinessProbeFailsByContainerName map[string]time.Duration
 	IgnoreLogs                               bool
+	// StopLogsOnReady stops streaming a container's logs once the pod becomes Ready,
+	// but only for containers that have a readiness probe (where Ready really means
+	// "startup finished"). See Tracker.stopLogsOnReady.
+	StopLogsOnReady bool
 }
 
 func NewTracker(name, namespace string, kube kubernetes.Interface, informerFactory *util.Concurrent[*informer.InformerFactory], opts Options) *Tracker {
@@ -134,6 +153,8 @@ func NewTracker(name, namespace string, kube kubernetes.Interface, informerFacto
 		LogsFromTime:                 time.Time{},
 
 		ignoreLogs: opts.IgnoreLogs,
+
+		stopLogsOnReady: opts.StopLogsOnReady,
 
 		readinessProbes:                          make(map[string]*ReadinessProbe),
 		ignoreReadinessProbeFailsByContainerName: opts.IgnoreReadinessProbeFailsByContainerName,
@@ -330,7 +351,7 @@ func (pod *Tracker) handlePodState(ctx context.Context, object *corev1.Pod) (cle
 		}
 	}
 
-	if err := pod.handleContainersState(object); err != nil {
+	if err := pod.handleContainersState(object, status.IsReady); err != nil {
 		cleanupFn()
 		return nil, fmt.Errorf("unable to handle pod containers state: %w", err)
 	}
@@ -408,7 +429,7 @@ func (pod *Tracker) handlePodState(ctx context.Context, object *corev1.Pod) (cle
 	return cleanupFn, nil
 }
 
-func (pod *Tracker) handleContainersState(object *corev1.Pod) error {
+func (pod *Tracker) handleContainersState(object *corev1.Pod, isReady bool) error {
 	allContainerStatuses := make([]corev1.ContainerStatus, 0)
 	allContainerStatuses = append(allContainerStatuses, object.Status.InitContainerStatuses...)
 	allContainerStatuses = append(allContainerStatuses, object.Status.ContainerStatuses...)
@@ -416,11 +437,32 @@ func (pod *Tracker) handleContainersState(object *corev1.Pod) error {
 	for _, cs := range allContainerStatuses {
 		if cs.State.Running != nil || cs.State.Terminated != nil {
 			oldState := pod.ContainerTrackerStates[cs.Name]
-			newState := lo.Ternary(pod.ignoreLogs, tracker.ContainerTrackerDone, tracker.FollowingContainerLogs)
+
+			newState := tracker.FollowingContainerLogs
+			if pod.ignoreLogs || (pod.stopLogsOnReady && isReady && pod.containerHasReadinessProbe(object, cs.Name)) {
+				newState = tracker.ContainerTrackerDone
+			}
+
+			// Stop-on-ready is terminal: once the pod became Ready we do not resume
+			// following even if it later loses readiness. This also prevents the state
+			// channel from filling up and blocking the Start loop (the container
+			// goroutine exits after Done, so a later Following would never be read).
+			if oldState == tracker.ContainerTrackerDone && newState == tracker.FollowingContainerLogs {
+				newState = tracker.ContainerTrackerDone
+			}
 
 			if oldState != newState {
 				pod.ContainerTrackerStates[cs.Name] = newState
 				pod.ContainerTrackerStateChanges[cs.Name] <- newState
+
+				// Interrupt an in-flight log follow when the container is marked done (e.g.
+				// the pod became Ready): the follow goroutine is blocked in the stream and
+				// would otherwise keep streaming until the tracking context is canceled.
+				if newState == tracker.ContainerTrackerDone {
+					if cancelAny, ok := pod.containerLogFollowCancel.Load(cs.Name); ok {
+						cancelAny.(context.CancelFunc)()
+					}
+				}
 
 				if log.Debug() {
 					fmt.Printf("pod/%s container/%s state changed %v -> %v\n", pod.ResourceName, cs.Name, oldState, newState)
@@ -430,6 +472,19 @@ func (pod *Tracker) handleContainersState(object *corev1.Pod) error {
 	}
 
 	return nil
+}
+
+// containerHasReadinessProbe reports whether the named container declares a
+// readiness probe. Only such containers are stopped on Ready: for them Ready
+// genuinely means "startup finished", while a container without a probe becomes
+// Ready as soon as it starts Running (so stopping would drop its logs entirely).
+func (pod *Tracker) containerHasReadinessProbe(object *corev1.Pod, containerName string) bool {
+	for i := range object.Spec.Containers {
+		if object.Spec.Containers[i].Name == containerName {
+			return object.Spec.Containers[i].ReadinessProbe != nil
+		}
+	}
+	return false
 }
 
 func (pod *Tracker) followContainerLogs(ctx context.Context, containerName string, sinceTime *metav1.Time) error {
@@ -534,6 +589,28 @@ func (pod *Tracker) trackContainer(ctx context.Context, containerName string, co
 					return nil
 				}
 
+				// Use a per-container cancellable context so the in-flight stream can be
+				// interrupted (via containerLogFollowCancel) when the pod becomes Ready —
+				// see handleContainersState. Store the cancel func before streaming so the
+				// Ready transition in the Start loop can always find it.
+				followCtx, cancelFollow := context.WithCancel(ctx)
+				pod.containerLogFollowCancel.Store(containerName, cancelFollow)
+
+				// Close the race between publishing the cancel func and Ready being
+				// processed: if the pod became Ready (container marked done) after we
+				// received Following but before Store, honor it now instead of starting
+				// a stream that would keep running after Ready.
+				select {
+				case st := <-containerTrackerStateChanges:
+					if st == tracker.ContainerTrackerDone {
+						pod.containerLogFollowCancel.Delete(containerName)
+						return nil
+					}
+					// A repeated Following (e.g. pod lost readiness then became ready again)
+					// is treated as "keep following"; fall through.
+				default:
+				}
+
 				var sinceTime *metav1.Time
 				if !pod.LogsFromTime.IsZero() {
 					sinceTime = &metav1.Time{
@@ -541,12 +618,13 @@ func (pod *Tracker) trackContainer(ctx context.Context, containerName string, co
 					}
 				}
 
-				if err := pod.followContainerLogs(ctx, containerName, sinceTime); err != nil {
+				if err := pod.followContainerLogs(followCtx, containerName, sinceTime); err != nil {
 					if log.Debug() {
 						fmt.Fprintf(os.Stderr, "pod/%s container/%s logs streaming error: %s\n", pod.ResourceName, containerName, err)
 					}
 				}
 
+				pod.containerLogFollowCancel.Delete(containerName)
 				return nil
 
 			case tracker.ContainerTrackerDone:
