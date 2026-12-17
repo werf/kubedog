@@ -46,15 +46,14 @@ type DynamicReadinessTracker struct {
 	timeout           time.Duration
 	noActivityTimeout time.Duration
 
-	saveLogsOnlyForNumberOfReplicas int
-	saveLogsOnlyForContainers       []string
-	saveLogsByRegex                 *regexp.Regexp
-	saveLogsByRegexForContainers    map[string]*regexp.Regexp
-	ignoreLogs                      bool
-	ignoreLogsForContainers         []string
-	ignoreLogsByRegex               *regexp.Regexp
-	ignoreLogsByRegexForContainers  map[string]*regexp.Regexp
-	saveEvents                      bool
+	saveLogsOnlyForContainers      []string
+	saveLogsByRegex                *regexp.Regexp
+	saveLogsByRegexForContainers   map[string]*regexp.Regexp
+	ignoreLogs                     bool
+	ignoreLogsForContainers        []string
+	ignoreLogsByRegex              *regexp.Regexp
+	ignoreLogsByRegexForContainers map[string]*regexp.Regexp
+	saveEvents                     bool
 }
 
 func NewDynamicReadinessTracker(
