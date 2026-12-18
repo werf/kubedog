@@ -11,6 +11,7 @@ import (
 
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -28,7 +29,10 @@ import (
 
 var errLogStreamingTimeout = errors.New("log streaming timeout reached")
 
-const containerLogLineLengthLimit = 64 * 1024
+const (
+	containerLogLineLengthLimit  = 64 * 1024
+	containerLogStreamRetryDelay = time.Second
+)
 
 type ContainerError struct {
 	Message       string
@@ -432,7 +436,7 @@ func (pod *Tracker) handleContainersState(object *corev1.Pod) error {
 	return nil
 }
 
-func (pod *Tracker) followContainerLogs(ctx context.Context, containerName string, sinceTime *metav1.Time) error {
+func (pod *Tracker) followContainerLogs(ctx context.Context, containerName string, sinceTime *metav1.Time, skipBefore time.Time) (lastLogTimestamp time.Time, err error) {
 	// See: https://github.com/kubernetes/kubernetes/issues/104580#issuecomment-905744137
 	ctx, _ = context.WithTimeoutCause(ctx, 3*time.Hour, errLogStreamingTimeout)
 
@@ -449,7 +453,7 @@ func (pod *Tracker) followContainerLogs(ctx context.Context, containerName strin
 
 	readCloser, err := req.Stream(ctx)
 	if err != nil {
-		return err
+		return lastLogTimestamp, err
 	}
 	defer readCloser.Close()
 
@@ -476,7 +480,19 @@ func (pod *Tracker) followContainerLogs(ctx context.Context, containerName strin
 
 					lineParts := strings.SplitN(line, " ", 2)
 					if len(lineParts) == 2 {
+						// Drop lines already delivered on a previous attempt: K8s truncates
+						// SinceTime to whole seconds, so a retry may re-send lines from the
+						// second that contained the last delivered line.
+						if !skipBefore.IsZero() {
+							if ts, parseErr := time.Parse(time.RFC3339Nano, lineParts[0]); parseErr == nil && !ts.After(skipBefore) {
+								continue
+							}
+						}
+
 						chunkLines = append(chunkLines, log.LogLine{Timestamp: lineParts[0], Message: lineParts[1]})
+						if ts, parseErr := time.Parse(time.RFC3339Nano, lineParts[0]); parseErr == nil {
+							lastLogTimestamp = ts
+						}
 					}
 
 					continue
@@ -501,7 +517,7 @@ func (pod *Tracker) followContainerLogs(ctx context.Context, containerName strin
 		}
 
 		if err != nil {
-			return err
+			return lastLogTimestamp, err
 		}
 
 		select {
@@ -510,18 +526,15 @@ func (pod *Tracker) followContainerLogs(ctx context.Context, containerName strin
 				fmt.Printf("Follow container logs for pod %q context canceled: %s\n", pod.ResourceName, context.Cause(ctx))
 			}
 
-			if errors.Is(ctx.Err(), errLogStreamingTimeout) {
-				return pod.followContainerLogs(ctx, containerName, &metav1.Time{
-					Time: time.Now(),
-				})
-			}
-
-			return nil
+			// A 3h stream timeout or an external cancellation: hand the last delivered
+			// line back so the caller can resume from it instead of jumping to now and
+			// skipping (or re-sending) output.
+			return lastLogTimestamp, nil
 		default:
 		}
 	}
 
-	return nil
+	return lastLogTimestamp, nil
 }
 
 func (pod *Tracker) trackContainer(ctx context.Context, containerName string, containerTrackerStateChanges chan tracker.TrackerState) error {
@@ -534,20 +547,54 @@ func (pod *Tracker) trackContainer(ctx context.Context, containerName string, co
 					return nil
 				}
 
-				var sinceTime *metav1.Time
+				// Keep the requested since-window until the first line is delivered, then
+				// resume from the last delivered line on retries. Resetting to time.Now() on
+				// every retry would skip the startup output this fix is meant to recover.
+				sinceTime := (*metav1.Time)(nil)
 				if !pod.LogsFromTime.IsZero() {
 					sinceTime = &metav1.Time{
 						Time: pod.LogsFromTime,
 					}
 				}
 
-				if err := pod.followContainerLogs(ctx, containerName, sinceTime); err != nil {
-					if log.Debug() {
-						fmt.Fprintf(os.Stderr, "pod/%s container/%s logs streaming error: %s\n", pod.ResourceName, containerName, err)
+				// Retry streaming instead of giving up after a single attempt: a transient
+				// failure to attach (pod restarting, connection reset) or a stream the kubelet
+				// ends early used to silently drop all logs of the container. Resume from the
+				// last delivered line and drop already-seen lines (K8s truncates SinceTime to
+				// whole seconds, so a retry can re-send the same second).
+				var lastLogTimestamp time.Time
+
+				for {
+					newLastLogTimestamp, err := pod.followContainerLogs(ctx, containerName, sinceTime, lastLogTimestamp)
+					if !newLastLogTimestamp.IsZero() {
+						lastLogTimestamp = newLastLogTimestamp
+					}
+
+					if err != nil {
+						// Errors that will never recover (pod deleted -> 404, no RBAC for
+						// pods/log -> 403) must not be retried every second: stop and surface
+						// them instead of only showing them in debug mode.
+						if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+							return fmt.Errorf("stream logs of container %q in pod %q: %w", containerName, pod.ResourceName, err)
+						}
+
+						if log.Debug() {
+							fmt.Fprintf(os.Stderr, "pod/%s container/%s logs streaming error: %s\n", pod.ResourceName, containerName, err)
+						}
+					}
+
+					if !lastLogTimestamp.IsZero() {
+						sinceTime = &metav1.Time{
+							Time: lastLogTimestamp,
+						}
+					}
+
+					select {
+					case <-ctx.Done():
+						return nil
+					case <-time.After(containerLogStreamRetryDelay):
 					}
 				}
-
-				return nil
 
 			case tracker.ContainerTrackerDone:
 				return nil
